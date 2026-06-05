@@ -11,7 +11,7 @@ from typing import ClassVar, Literal
 import httpx
 import mlx.core as mx
 from mflux.models.common.vae.tiling_config import TilingConfig
-from mflux.models.flux2.variants.txt2img.flux2_klein import Flux2Klein
+from mflux.models.flux2.variants.edit.flux2_klein_edit import Flux2KleinEdit
 
 from backend import eviction  # noqa: F401  (import installs per-component reload patch)
 from backend.text_encoder_4bit import load_te_4bit
@@ -241,31 +241,35 @@ def _build_model(
     backend: Backend,
     model_path: str | None,
     config: PipelineConfig,
-) -> Flux2Klein:
+) -> Flux2KleinEdit:
+    # We load Flux2KleinEdit (not Flux2Klein) so one model serves both txt2img and
+    # edit: with no image_paths the reference conditioning is meant to be a no-op,
+    # yielding pure txt2img. Klein-fast precision still selects the packed ternary
+    # (2bit) vs binary (1bit) transformer, exactly as the old Flux2Klein build did.
+    # vae_variant/bucketed_seq_len are not accepted by Flux2KleinEdit; vae_variant
+    # defaults to "full", which matches the baked model's on-disk vae/
+    # (block_out_channels [128,256,512,512]) — the slim-checkpoint eviction patch
+    # then loads that full VAE directly from disk.
     if backend in REMOTE_BACKENDS:
         raise ValueError(
             f"Backend {backend!r} is remote-only; build via RemoteGpuPipeline, "
             "not FluxPipeline._build_model."
         )
     if backend == "bonsai-ternary-mlx":
-        return Flux2Klein(
+        return Flux2KleinEdit(
             model_path=model_path,
             use_klein_fast_transformer=True,
             klein_fast_precision="2bit",
-            vae_variant="small",
             evict_text_encoder=config.evict_text_encoder,
             lazy_components=config.lazy_components,
-            bucketed_seq_len=config.bucketed_seq_len,
         )
     if backend == "bonsai-binary-mlx":
-        return Flux2Klein(
+        return Flux2KleinEdit(
             model_path=model_path,
             use_klein_fast_transformer=True,
             klein_fast_precision="1bit",
-            vae_variant="small",
             evict_text_encoder=config.evict_text_encoder,
             lazy_components=config.lazy_components,
-            bucketed_seq_len=config.bucketed_seq_len,
         )
     raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}.")
 
@@ -285,7 +289,7 @@ class FluxPipeline:
         self.config = config
         self._backend: Backend | None = None
         self._model_path: str | None = None
-        self._model: Flux2Klein | None = None
+        self._model: Flux2KleinEdit | None = None
         self.last_swap_seconds: float | None = None
         self.last_peak_memory_mb: float | None = None
         self._load(backend=config.backend, model_path=_default_model_path_for(config.backend, config))
@@ -360,6 +364,8 @@ class FluxPipeline:
         guidance: float = DEFAULT_GUIDANCE,
         tiled_vae: bool | None = None,
         max_sequence_length: int | None = None,
+        image_paths: list[str] | None = None,
+        image_strength: float | None = None,
     ) -> bytes:
         assert self._model is not None
         tiling = _resolve_tiling_config(
@@ -377,10 +383,12 @@ class FluxPipeline:
             tiling is not None,
             tiling.vae_decode_tile_size if tiling is not None else None,
         )
-        effective_max_seq = (
-            max_sequence_length if max_sequence_length is not None else self.config.max_sequence_length
-        )
         mx.reset_peak_memory()
+        # Flux2KleinEdit.generate_image does not accept max_sequence_length or
+        # evict_transformer (they were Flux2Klein-only memory/prompt-length knobs).
+        # max_sequence_length stays in this signature for caller compatibility but is
+        # intentionally not forwarded; equivalence of the resulting image is verified
+        # by backend/tests/smoke_reference_image.py.
         generated = self._model.generate_image(
             seed=seed,
             prompt=prompt,
@@ -388,8 +396,8 @@ class FluxPipeline:
             height=height,
             width=width,
             guidance=guidance,
-            max_sequence_length=effective_max_seq,
-            evict_transformer=self.config.evict_transformer,
+            image_paths=image_paths,
+            image_strength=image_strength,
         )
         # VAE-only eviction (tx_evict=False, vae_evict=True). When tx_evict is on
         # Klein has already bundled-evicted VAE via evict_transformer_and_vae.
@@ -481,7 +489,11 @@ class RemoteGpuPipeline:
         guidance: float = DEFAULT_GUIDANCE,
         tiled_vae: bool | None = None,
         max_sequence_length: int | None = None,
+        image_paths: list[str] | None = None,
+        image_strength: float | None = None,
     ) -> bytes:
+        if image_paths:
+            raise RuntimeError("Reference images are not supported on the gemlite (GPU) backend.")
         body: dict[str, object] = {
             "prompt": prompt,
             "seed": seed,
