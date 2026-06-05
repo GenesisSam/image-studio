@@ -19,6 +19,7 @@ import { useBackends } from "@/lib/use-backends";
 import { cn } from "@/lib/utils";
 import { BatchResultPanel } from "@/components/batch-result-panel";
 import { HistoryGrid } from "@/components/history-grid";
+import { ReferenceImageInput } from "@/components/reference-image-input";
 import { ResultPanel } from "@/components/result-panel";
 import { SiteNav } from "@/components/site-nav";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,14 @@ const SAMPLE_PROMPTS = [
   "A red fox curled beneath paper lanterns, ink wash style, gentle shadows",
   "A glass terrarium city at night, miniature streets, glowing storefronts",
 ];
+
+async function toBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  let binary = "";
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
 
 async function parseError(response: Response) {
   const contentType = response.headers.get("content-type") ?? "";
@@ -73,6 +82,8 @@ export function StudioClient() {
   const [steps, setSteps] = useState(4);
   const [resolutionId, setResolutionId] = useState<string>(DEFAULT_RESOLUTION_ID);
   const [selectedFamily, setSelectedFamily] = useState<ModelFamily>(defaultFamily);
+  const [referenceImages, setReferenceImages] = useState<File[]>([]);
+  const [imageStrength, setImageStrength] = useState(0.65);
   // Sync the picker to the server-resolved default as soon as /api/backends lands.
   // After the first user pick, we only re-snap when the prior selection is no
   // longer in the supported list — otherwise the user's explicit choice persists.
@@ -146,7 +157,9 @@ export function StudioClient() {
   }, [prompt]);
 
   const resolution = useMemo(() => resolutionById(resolutionId), [resolutionId]);
-  const generateDisabled = isLoading || prompt.trim().length === 0;
+  const referenceActive = referenceImages.length > 0;
+  const referenceGemliteConflict = referenceActive && kind === "gemlite";
+  const generateDisabled = isLoading || prompt.trim().length === 0 || referenceGemliteConflict;
 
   const handleRandomizeSeed = useCallback(() => {
     setSeed(Math.floor(Math.random() * 2 ** 31));
@@ -224,6 +237,10 @@ export function StudioClient() {
               height: resolution.height,
               width: resolution.width,
               backend: backendForRequest,
+              ...(referenceImages.length > 0 && {
+                reference_images: await Promise.all(referenceImages.map(toBase64)),
+                image_strength: imageStrength,
+              }),
             }),
           });
         } catch (err) {
@@ -301,9 +318,11 @@ export function StudioClient() {
     },
     [
       generateDisabled,
+      imageStrength,
       mode,
       prompt,
       pushHistory,
+      referenceImages,
       resolution.height,
       resolution.width,
       resolutionId,
@@ -347,6 +366,14 @@ export function StudioClient() {
                 onChange={(e) => setPrompt(e.target.value)}
               />
 
+              <ReferenceImageInput
+                value={referenceImages}
+                onChange={setReferenceImages}
+                strength={imageStrength}
+                onStrengthChange={setImageStrength}
+                disabled={isLoading}
+              />
+
               {/* Compact settings row */}
               <div className="flex flex-wrap items-end gap-2 border-t border-border/60 pt-2">
               <fieldset
@@ -370,6 +397,11 @@ export function StudioClient() {
                     </select>
                     <ChevronDown aria-hidden className="pointer-events-none absolute right-2 top-1/2 size-3 -translate-y-1/2 text-muted" />
                   </div>
+                  {referenceGemliteConflict && (
+                    <span className="text-[10px] text-[var(--danger)] leading-tight mt-0.5">
+                      레퍼런스 사용 중 — Apple Silicon(mlx) 전용입니다.
+                    </span>
+                  )}
                 </div>
 
                 {/* Resolution */}
