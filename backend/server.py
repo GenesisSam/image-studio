@@ -32,6 +32,7 @@ from backend.pipeline import (
     ModelFamily,
     PipelineConfig,
     RemoteGpuPipeline,
+    decode_reference_images,
     make_pipeline,
 )
 
@@ -144,6 +145,14 @@ class GenerateRequest(BaseModel):
     model_path: str | None = Field(default=None)
     tiled_vae: bool | None = Field(default=None)
     max_sequence_length: int | None = Field(default=None, ge=1)
+    reference_images: list[str] | None = Field(default=None)
+    image_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_reference_images(self) -> "GenerateRequest":
+        if self.reference_images is not None and len(self.reference_images) > 3:
+            raise ValueError("reference_images must contain at most 3 entries.")
+        return self
 
 
 @asynccontextmanager
@@ -205,18 +214,27 @@ async def generate(request: GenerateRequest) -> Response:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        if request.reference_images and BACKEND_TO_KIND[target_backend] == "gemlite":
+            raise HTTPException(
+                status_code=422,
+                detail="Reference images are only supported on the mlx (Apple Silicon) backend.",
+            )
+
         try:
             gen_start = time.perf_counter()
-            image_bytes = pipeline.generate_png(
-                prompt=request.prompt,
-                seed=request.seed,
-                steps=request.steps,
-                height=request.height,
-                width=request.width,
-                guidance=request.guidance,
-                tiled_vae=request.tiled_vae,
-                max_sequence_length=request.max_sequence_length,
-            )
+            with decode_reference_images(request.reference_images) as ref_paths:
+                image_bytes = pipeline.generate_png(
+                    prompt=request.prompt,
+                    seed=request.seed,
+                    steps=request.steps,
+                    height=request.height,
+                    width=request.width,
+                    guidance=request.guidance,
+                    tiled_vae=request.tiled_vae,
+                    max_sequence_length=request.max_sequence_length,
+                    image_paths=ref_paths,
+                    image_strength=request.image_strength,
+                )
             wall_seconds = time.perf_counter() - gen_start
             headers = {"X-Wall-Seconds": f"{wall_seconds:.3f}"}
             if pipeline.last_peak_memory_mb is not None:
