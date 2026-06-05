@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import contextlib
 import gc
 import io
 import logging
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import ClassVar, Literal
@@ -280,6 +284,32 @@ def _default_model_path_for(backend: Backend, config: PipelineConfig) -> str | N
     if backend == "bonsai-binary-mlx":
         return config.baked_binary_model_path
     return None
+
+
+@contextlib.contextmanager
+def decode_reference_images(reference_images: list[str] | None):
+    """base64 PNG/JPEG strings -> temp files, cleaned up on exit.
+    None/empty -> yields None (pure txt2img path). Accepts data: URL prefix."""
+    if not reference_images:
+        yield None
+        return
+    tmp_paths: list[str] = []
+    try:
+        for i, raw in enumerate(reference_images):
+            payload = raw.split(",", 1)[1] if raw.startswith("data:") else raw
+            try:
+                data = base64.b64decode(payload, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"reference_images[{i}] is not valid base64") from exc
+            fd, path = tempfile.mkstemp(suffix=".png", prefix="bonsai_ref_")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            tmp_paths.append(path)
+        yield tmp_paths
+    finally:
+        for p in tmp_paths:
+            with contextlib.suppress(OSError):
+                os.unlink(p)
 
 
 class FluxPipeline:
